@@ -1,0 +1,212 @@
+name: Disposable Actions merge-hold control
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_id:
+        description: Numeric ID of the new disposable repository
+        required: true
+        type: string
+      pr_number:
+        description: Synthetic PR number
+        required: true
+        type: string
+      head_sha:
+        description: Full synthetic PR head SHA
+        required: true
+        type: string
+      base_sha:
+        description: Full expected main SHA
+        required: true
+        type: string
+      confirm:
+        description: Type RUN_TEST_ONLY_MERGE
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  paired-control:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Run trusted synthetic control
+        env:
+          LAB_TOKEN: ${{ github.token }}
+          LAB_REPOSITORY: ${{ github.repository }}
+          LAB_WORKFLOW_SHA: ${{ github.sha }}
+          LAB_REF: ${{ github.ref }}
+          LAB_REPO_ID: ${{ inputs.repo_id }}
+          LAB_PR: ${{ inputs.pr_number }}
+          LAB_HEAD: ${{ inputs.head_sha }}
+          LAB_BASE: ${{ inputs.base_sha }}
+          LAB_CONFIRM: ${{ inputs.confirm }}
+        shell: bash
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          class RefuseRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          opener = urllib.request.build_opener(RefuseRedirect)
+          token = os.environ["LAB_TOKEN"]
+          repository = os.environ["LAB_REPOSITORY"]
+          repo_id = os.environ["LAB_REPO_ID"]
+          number = os.environ["LAB_PR"]
+          head = os.environ["LAB_HEAD"]
+          base = os.environ["LAB_BASE"]
+          workflow_sha = os.environ["LAB_WORKFLOW_SHA"]
+          context = "lab/actions-hold"
+          marker = "aeon-disposable-merge-hold-actions-stage1"
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          require(os.environ["LAB_CONFIRM"] == "RUN_TEST_ONLY_MERGE", "confirmation mismatch")
+          require(os.environ["LAB_REF"] == "refs/heads/main", "dispatch must use main")
+          require(re.fullmatch(r"[A-Za-z0-9_.-]+/aeon-disposable-merge-hold-[A-Za-z0-9-]+", repository),
+                  "repository name does not match test-only pattern")
+          require(repo_id.isdecimal() and int(repo_id) > 0, "invalid repository ID")
+          require(number.isdecimal() and int(number) > 0, "invalid PR number")
+          for name, value in (("head", head), ("base", base), ("workflow", workflow_sha)):
+              require(re.fullmatch(r"[0-9a-f]{40}", value), f"invalid {name} SHA")
+          require(workflow_sha == base, "workflow must run at expected default-branch SHA")
+
+          def api(method, path, body=None, allow_405=False):
+              require(path == f"/repos/{repository}" or path.startswith(f"/repos/{repository}/"),
+                      "endpoint outside disposable repository")
+              data = None if body is None else json.dumps(body).encode()
+              request = urllib.request.Request(
+                  "https://api.github.com" + path,
+                  data=data,
+                  method=method,
+                  headers={
+                      "Authorization": "Bearer " + token,
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              try:
+                  with opener.open(request, timeout=20) as response:
+                      content = response.read(65537)
+                      require(len(content) <= 65536, "API response too large")
+                      return response.status, json.loads(content) if content else {}
+              except urllib.error.HTTPError as error:
+                  content = error.read(65537)
+                  require(len(content) <= 65536, "API error response too large")
+                  if allow_405 and error.code == 405:
+                      try:
+                          return 405, json.loads(content)
+                      except json.JSONDecodeError:
+                          raise RuntimeError("unparseable merge refusal") from None
+                  raise RuntimeError(f"GitHub API refused request with HTTP {error.code}") from None
+              except urllib.error.URLError:
+                  raise RuntimeError("GitHub API unavailable") from None
+
+          root = f"/repos/{repository}"
+          _, info = api("GET", root)
+          require(info["id"] == int(repo_id), "repository ID mismatch")
+          require(info["private"] is False and info["fork"] is False, "repository is not public/non-fork")
+          require(info["owner"]["type"] == "User", "repository must be personally owned")
+          require(info.get("description") == marker, "repository marker mismatch")
+          require(info["default_branch"] == "main", "default branch is not main")
+          owner_id = info["owner"]["id"]
+          _, main_ref = api("GET", root + "/git/ref/heads/main")
+          require(main_ref["object"]["sha"] == base, "main has changed")
+          print(f"repository={repository} id={repo_id} owner_id={owner_id} workflow_sha={workflow_sha}")
+
+          def read_pr():
+              _, pr = api("GET", f"{root}/pulls/{number}")
+              require(pr["state"] == "open" and not pr["draft"] and not pr["auto_merge"], "unsafe PR state")
+              require(pr["title"] == "Synthetic Actions hold control", "PR title marker mismatch")
+              require(pr["body"] == marker, "PR body marker mismatch")
+              require(pr["head"]["sha"] == head and pr["base"]["sha"] == base, "PR head or base changed")
+              require(pr["head"]["repo"]["id"] == int(repo_id), "head is not in test repo")
+              require(pr["base"]["repo"]["id"] == int(repo_id) and pr["base"]["ref"] == "main",
+                      "base is not test repo main")
+              require(pr["head"]["ref"].startswith("lab-"), "PR head branch is not a lab branch")
+              return pr
+
+          def wait(description, fn, predicate):
+              deadline = time.monotonic() + 300
+              while True:
+                  value = fn()
+                  if predicate(value):
+                      return value
+                  if time.monotonic() >= deadline:
+                      raise RuntimeError("timed out: " + description)
+                  time.sleep(5)
+
+          def status(state, description):
+              _, created = api("POST", f"{root}/statuses/{head}", {
+                  "context": context, "state": state, "description": description,
+              })
+              creator = created.get("creator") or {}
+              require(creator.get("type") == "Bot" and creator.get("login") == "github-actions[bot]",
+                      "status creator is not the expected Actions bot")
+              require(isinstance(creator.get("id"), int) and creator["id"] != owner_id,
+                      "status creator is not distinct from repository owner")
+              status_id = created["id"]
+
+              def latest():
+                  _, statuses = api("GET", f"{root}/commits/{head}/statuses?per_page=100")
+                  require(len(statuses) < 100, "status listing may be truncated")
+                  return next((s for s in statuses if s["context"].lower() == context), None)
+
+              observed = wait(
+                  "status read-back",
+                  latest,
+                  lambda item: item is not None and item["id"] == status_id and item["state"] == state,
+              )
+              require((observed.get("creator") or {}).get("id") == creator["id"], "creator read-back differs")
+              print(f"status={state} status_id={status_id} creator_id={creator['id']} creator={creator['login']}")
+              return creator["id"]
+
+          def mergeability(allowed):
+              pr = wait("mergeability", read_pr, lambda p: p.get("mergeable") is not None
+                        and p.get("mergeable_state") in allowed)
+              require(pr["mergeable"] is True, "PR has merge conflicts")
+              print(f"pr={number} head={head} base={base} test_merge_sha={pr.get('merge_commit_sha')} "
+                    f"mergeable_state={pr['mergeable_state']}")
+              return pr
+
+          read_pr()
+          bot_id = status("pending", "synthetic hold control")
+          mergeability({"blocked", "unstable"})
+          code, refusal = api("PUT", f"{root}/pulls/{number}/merge",
+                              {"sha": head, "merge_method": "merge"}, allow_405=True)
+          require(code == 405, "UNSAFE: merge did not refuse while pending")
+          message = str(refusal.get("message", "")).lower()
+          require(context in message and "required" in message and ("pending" in message or "expected" in message),
+                  "merge refusal does not establish the required pending context")
+          read_pr()
+          print("pending merge refused for required context; PR remains open at expected head and base")
+
+          require(status("success", "synthetic hold released") == bot_id, "status producer changed")
+          mergeability({"clean"})
+          code, merged = api("PUT", f"{root}/pulls/{number}/merge",
+                             {"sha": head, "merge_method": "merge"}, allow_405=True)
+          require(code == 200 and merged.get("merged") is True, "positive merge did not succeed")
+          _, final = api("GET", f"{root}/pulls/{number}")
+          require(final.get("merged") is True and final["head"]["sha"] == head,
+                  "merged effect/head not confirmed")
+          print(f"positive merge confirmed; sha={merged.get('sha')} creator_id={bot_id}")
+          print("Protection settings must be independently read back by the admin before and after this run.")
+          print("This paired control is not proof of production behavior or stale-write fencing.")
+          PY
